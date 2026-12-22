@@ -24,10 +24,10 @@ early development — usable for basic editing and journaling, but expect rough 
 
 *** from source
 
-Requires [[https://rustup.rs/][Rust]] 1.75 or later.
+Requires [[https://rustup.rs/][Rust]] 1.88 or later.
 
 #+begin_src sh
-git clone https://github.com/damien/clignote
+git clone https://github.com/mewfree/clignote
 cd clignote
 cargo install --path crates/cln
 #+end_src
@@ -45,7 +45,7 @@ cargo install clignote
 ** usage
 
 #+begin_src sh
-cln file.org          # open a file
+cln file.org          # open a file (created on save if missing)
 cln                   # start with an empty buffer
 cln dir/              # browse a directory
 #+end_src
@@ -89,7 +89,7 @@ cln dir/              # browse a directory
 | ~SPC j t~ | journal: open today, no new entry |
 | ~SPC j n / p~, ~C-n / C-p~ | journal: next / previous day |
 | ~SPC q q~ | quit                          |
-| ~:w~      | save                          |
+| ~:w [file]~ | save (~:w!~ overwrites another file) |
 | ~:q~      | quit                          |
 | ~:wq~     | save and quit                 |
 | ~:e file~ | open a file (~:e!~ discards changes) |

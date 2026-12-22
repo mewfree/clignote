@@ -217,7 +217,7 @@ impl App {
             _ => None,
         };
         let pane = match file_path {
-            Some(p) if browse_target.is_none() => Pane::from_file(p)?,
+            Some(p) if browse_target.is_none() => Pane::open(Path::new(p))?,
             _ => Pane::empty(),
         };
         let buffers = match &pane.file_path {
@@ -310,7 +310,8 @@ impl App {
             .pane_rects
             .iter()
             .position(|r| r.contains(Position::new(col as u16, row as u16)));
-        let Some(i) = hit else {
+        // Several events can arrive between renders, so a pane may be gone.
+        let Some(i) = hit.filter(|&i| i < self.panes.len()) else {
             return;
         };
         let rect = self.pane_rects[i];
@@ -560,7 +561,9 @@ impl App {
             Action::ClosePane => self.close_active_pane(),
             Action::NextPane => self.cycle_pane(),
             Action::FocusPane(dir) => self.focus_pane(dir),
-            Action::SaveFile => self.save_active(),
+            Action::SaveFile => {
+                self.save_active();
+            }
             Action::SaveCommitPush => self.save_commit_push(),
             Action::ToggleWrap => {
                 self.wrap = !self.wrap;
@@ -742,10 +745,13 @@ impl App {
         match verb {
             "q" => self.quit_if_clean(),
             "q!" => self.should_quit = true,
-            "w" => self.save_active(),
+            "w" => self.write_command(arg, false),
+            "w!" => self.write_command(arg, true),
+            // Never quit past a failed save, or drop edits in another pane.
             "wq" | "x" => {
-                self.save_active();
-                self.should_quit = true;
+                if self.save_active() {
+                    self.quit_if_clean();
+                }
             }
             "sp" | "split" => self.split(SplitDir::Horizontal),
             "vs" | "vsplit" => self.split(SplitDir::Vertical),
@@ -1047,7 +1053,7 @@ impl App {
             self.message = Some("Unsaved changes — :w first, or :e! to discard".into());
             return;
         }
-        match Pane::from_file(path) {
+        match Pane::open(path) {
             Ok(pane) => self.install_pane(pane),
             Err(e) => {
                 self.message = Some(format!("Cannot open \"{}\": {e}", path.display()));
@@ -1367,8 +1373,25 @@ impl App {
         }
     }
 
-    fn save_active(&mut self) {
-        let result = self.panes[self.active_pane].save();
+    /// Save the active pane and report the outcome. Returns whether it worked.
+    fn save_active(&mut self) -> bool {
+        let result = self.pane_mut().save();
+        let saved = result.is_ok();
+        self.message = Some(result.unwrap_or_else(|e| e));
+        saved
+    }
+
+    /// `:w [path]` / `:w! [path]`.
+    fn write_command(&mut self, arg: Option<&str>, force: bool) {
+        let Some(path) = arg.map(Path::new) else {
+            self.save_active();
+            return;
+        };
+        let was_unnamed = self.pane().file_path.is_none();
+        let result = self.pane_mut().save_as(path, force);
+        if was_unnamed && result.is_ok() {
+            self.record_buffer(path.to_path_buf());
+        }
         self.message = Some(result.unwrap_or_else(|e| e));
     }
 
@@ -1469,6 +1492,50 @@ mod tests {
 
     fn cursor(app: &App) -> (usize, usize) {
         (app.pane().cursor_row, app.pane().cursor_col)
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cln-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn wq_does_not_quit_when_the_save_fails() {
+        let mut app = app_with("text");
+        app.pane_mut().insert_char('x');
+        press(&mut app, ":wq\n");
+        assert!(!app.should_quit); // no file name
+        press(&mut app, ":q!\n");
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn write_with_a_name_saves_and_adopts_it() {
+        let dir = temp_dir("write");
+        let (new, taken) = (dir.join("new.org"), dir.join("taken.org"));
+        std::fs::write(&taken, "keep\n").unwrap();
+        let mut app = app_with("text");
+        press(&mut app, &format!(":w {}\n", taken.display()));
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "keep\n");
+        press(&mut app, &format!(":w {}\n", new.display()));
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "text\n");
+        assert_eq!(app.pane().file_path.as_ref(), Some(&new));
+        press(&mut app, ":wq\n");
+        assert!(app.should_quit);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_file_opens_as_an_empty_buffer() {
+        let dir = temp_dir("open");
+        let path = dir.join("new.org");
+        let mut app = App::new(path.to_str()).unwrap();
+        assert!(!app.pane().modified);
+        press(&mut app, "ihi\x1b:wq\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hi\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

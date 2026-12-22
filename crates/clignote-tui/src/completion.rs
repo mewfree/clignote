@@ -51,7 +51,7 @@ pub fn path_completions(partial: &str) -> Vec<String> {
 /// Split a file-opening command like `"e notes/foo"` into `("e ", "notes/foo")`.
 /// Returns `None` if the command doesn't take a file argument.
 pub fn split_file_command(cmd: &str) -> Option<(String, String)> {
-    for verb in &["edit!", "edit", "e!", "e", "w"] {
+    for verb in &["edit!", "edit", "e!", "e", "w!", "w"] {
         if let Some(rest) = cmd.strip_prefix(verb) {
             if rest.is_empty() || rest.starts_with(' ') {
                 return Some((format!("{verb} "), rest.trim().to_string()));

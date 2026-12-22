@@ -80,6 +80,8 @@ pub struct Pane {
     pub viewport_top: usize,
     /// First visible buffer column (horizontal scroll).
     pub viewport_left: usize,
+    /// Screen rows shown by the last render.
+    view_height: usize,
     pub file_path: Option<PathBuf>,
     pub modified: bool,
     /// Per-line diff status vs the committed HEAD version.
@@ -123,6 +125,17 @@ impl Pane {
         })
     }
 
+    /// Open `path`, or start an empty buffer for it if it doesn't exist yet.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        match path.try_exists() {
+            Ok(false) => Ok(Self {
+                file_path: Some(path.to_path_buf()),
+                ..Self::empty()
+            }),
+            _ => Self::from_file(path),
+        }
+    }
+
     /// A not-yet-written file at `path` with initial `lines`.
     pub fn new_file(path: PathBuf, lines: Vec<String>) -> Self {
         Self {
@@ -150,6 +163,7 @@ impl Pane {
             cursor_col: 0,
             viewport_top: 0,
             viewport_left: 0,
+            view_height: 0,
             file_path: None,
             modified: false,
             git_diff: Vec::new(),
@@ -373,6 +387,7 @@ impl Pane {
 
     /// Keep the cursor inside the visible viewport (vertical and horizontal).
     pub fn scroll_to_cursor(&mut self, height: usize, width: usize) {
+        self.view_height = height;
         let ranges = self.fold_ranges();
         // The viewport may start inside a freshly folded region.
         if let Some(r) = fold::range_containing(&ranges, self.viewport_top) {
@@ -419,29 +434,34 @@ impl Pane {
     }
 
     pub fn scroll_down(&mut self, n: usize) {
-        let ranges = self.fold_ranges();
-        for _ in 0..n {
-            match fold::next_visible(&ranges, self.lines.len(), self.viewport_top) {
-                Some(next) => self.viewport_top = next,
-                None => break,
-            }
-        }
+        self.scroll_rows(n, true);
         self.cursor_row = self.cursor_row.max(self.viewport_top);
-        if self.cursor_row >= self.lines.len() {
-            self.cursor_row = self.lines.len().saturating_sub(1);
+        self.clamp_col();
+    }
+
+    /// Scroll up `n` rows, taking the cursor along once it would drop off the
+    /// bottom of the screen.
+    pub fn scroll_up(&mut self, n: usize) {
+        self.scroll_rows(n, false);
+        let mut layout = self.screen_layout(&self.fold_ranges(), self.view_height);
+        // A wrapped row cut off at the bottom may not have room for the cursor.
+        while let Some((row, seg)) = layout.pop() {
+            if seg + 1 == self.row_height(row) || row == self.viewport_top {
+                self.cursor_row = self.cursor_row.min(row);
+                break;
+            }
         }
         self.clamp_col();
     }
 
-    pub fn scroll_up(&mut self, n: usize) {
+    fn scroll_rows(&mut self, n: usize, down: bool) {
         let ranges = self.fold_ranges();
         for _ in 0..n {
-            match fold::prev_visible(&ranges, self.viewport_top) {
-                Some(prev) => self.viewport_top = prev,
+            match self.visible_neighbor(&ranges, self.viewport_top, down) {
+                Some(row) => self.viewport_top = row,
                 None => break,
             }
         }
-        self.clamp_col();
     }
 
     // ── Folding ───────────────────────────────────────────────────────────────
@@ -973,12 +993,35 @@ impl Pane {
         let Some(path) = &self.file_path else {
             return Err("No file name — use :w <filename>".into());
         };
-        let content = self.lines.join("\n") + "\n";
-        std::fs::write(path, content).map_err(|e| format!("Error writing: {e}"))?;
-        let msg = format!("\"{}\" written", path.display());
+        let msg = self.write_to(path)?;
         self.modified = false;
         self.refresh_head_lines();
         Ok(msg)
+    }
+
+    /// `:w <path>`: write the buffer to `path`. An unnamed buffer takes that
+    /// name; otherwise it's a copy and the buffer keeps its own file. Refuses
+    /// to replace another existing file unless `force`.
+    pub fn save_as(&mut self, path: &Path, force: bool) -> Result<String, String> {
+        if self.file_path.as_deref() == Some(path) {
+            return self.save();
+        }
+        if !force && path.exists() {
+            return Err("File exists — use :w! to overwrite".into());
+        }
+        let msg = self.write_to(path)?;
+        if self.file_path.is_none() {
+            self.file_path = Some(path.to_path_buf());
+            self.modified = false;
+            self.refresh_head_lines();
+        }
+        Ok(msg)
+    }
+
+    fn write_to(&self, path: &Path) -> Result<String, String> {
+        let content = self.lines.join("\n") + "\n";
+        std::fs::write(path, content).map_err(|e| format!("Error writing: {e}"))?;
+        Ok(format!("\"{}\" written", path.display()))
     }
 }
 
@@ -1288,6 +1331,18 @@ mod tests {
         p.cursor_row = 0;
         p.scroll_to_cursor(4, 10);
         assert_eq!(p.viewport_top, 0);
+    }
+
+    #[test]
+    fn wheel_up_takes_the_cursor_along() {
+        let doc = (0..30).map(|i| i.to_string()).collect::<Vec<_>>();
+        let mut p = pane_with_doc(&doc.join("\n"));
+        p.cursor_row = 29;
+        p.scroll_to_cursor(10, 10);
+        assert_eq!(p.viewport_top, 20);
+        p.scroll_up(3);
+        p.scroll_to_cursor(10, 10);
+        assert_eq!((p.viewport_top, p.cursor_row), (17, 26));
     }
 
     #[test]
