@@ -4,6 +4,8 @@
 //! Everything here is a pure function over `&str` / `&[String]` so it can be
 //! unit-tested without a pane; `Pane` applies the results to the buffer.
 
+use clignote_core::TODO_KEYWORDS;
+
 use crate::fold::{heading_level, subtree_end};
 
 /// A structural editing command (bound to `M-h/l/j/k`, `S-←/→` and `SPC m …`).
@@ -85,16 +87,6 @@ pub fn shift_level(line: &str, promote: bool) -> Option<String> {
         Some(format!("*{line}"))
     }
 }
-
-const TODO_KEYWORDS: &[&str] = &[
-    "TODO",
-    "NEXT",
-    "DOING",
-    "WAITING",
-    "HOLD",
-    "DONE",
-    "CANCELLED",
-];
 
 /// Cycle the TODO keyword of a headline: (none) → TODO → DONE → (none),
 /// or the reverse. Other known keywords count as "open" (TODO-like).

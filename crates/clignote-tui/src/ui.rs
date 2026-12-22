@@ -1,3 +1,4 @@
+use clignote_core::{is_tag_char, TODO_KEYWORDS};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -801,35 +802,14 @@ fn style_heading(chars: &[char], styles: &mut [Style], star_count: usize) {
     let mut pos = star_count + 1;
 
     // TODO keyword
-    const KEYWORDS: &[(&str, Color, bool)] = &[
-        ("TODO", Color::LightRed, true),
-        ("NEXT", Color::LightYellow, true),
-        ("DOING", Color::LightYellow, true),
-        ("WAITING", Color::LightMagenta, false),
-        ("HOLD", Color::LightMagenta, false),
-        ("DONE", Color::Green, false),
-        ("CANCELLED", Color::DarkGray, false),
-    ];
-    for &(kw, color, bold) in KEYWORDS {
-        let kw_len = kw.len(); // ASCII, so bytes == chars
-        let matches_kw = chars
-            .get(pos..pos + kw_len)
-            .is_some_and(|w| kw.chars().eq(w.iter().copied()));
-        if matches_kw {
-            let next = chars.get(pos + kw_len).copied();
-            if next == Some(' ') || next.is_none() {
-                let mut kw_style = Style::default().fg(color);
-                if bold {
-                    kw_style = kw_style.add_modifier(Modifier::BOLD);
-                }
-                styles[pos..pos + kw_len].fill(kw_style);
-                pos += kw_len;
-                if pos < n && chars[pos] == ' ' {
-                    styles[pos] = title_style;
-                    pos += 1;
-                }
-                break;
-            }
+    let word_len = chars[pos..].iter().take_while(|&&c| c != ' ').count();
+    let word: String = chars[pos..pos + word_len].iter().collect();
+    if TODO_KEYWORDS.contains(&word.as_str()) {
+        styles[pos..pos + word_len].fill(todo_style(&word));
+        pos += word_len;
+        if pos < n {
+            styles[pos] = title_style;
+            pos += 1;
         }
     }
 
@@ -867,38 +847,34 @@ fn find_tags_char_col(chars: &[char], from: usize) -> usize {
     if chars.last() != Some(&':') {
         return n;
     }
-    // `close` is a ':' ending a tag; walk left one tag at a time.
-    let mut close = n - 1;
-    loop {
-        if close == 0 {
-            return n;
-        }
-        let seg_start = chars[..close]
-            .iter()
-            .rposition(|&c| !is_tag_char(c))
-            .map_or(0, |p| p + 1);
-        // Empty tag, or the tag starts inside the title/keyword/priority.
-        if seg_start == close || seg_start <= from {
-            return n;
-        }
-        // The tag must be preceded by the ':' that separates/opens it.
-        if chars[seg_start - 1] != ':' {
-            return n;
-        }
-        let open = seg_start - 1;
-        if open == 0 {
-            return n;
-        }
-        // Whitespace before the colon (or the title boundary) opens the section.
-        if matches!(chars[open - 1], ' ' | '\t') || open - 1 < from {
-            return if open > from { open } else { n };
-        }
-        close = open;
+    // The section is the last word, and may not swallow the whole title.
+    let title = &chars[from.min(n)..];
+    let Some(ws) = title.iter().rposition(|c| matches!(c, ' ' | '\t')) else {
+        return n;
+    };
+    let open = from + ws + 1;
+    let valid = chars[open] == ':'
+        && open < n - 1
+        && chars[open + 1..n - 1]
+            .split(|&c| c == ':')
+            .all(|t| !t.is_empty() && t.iter().copied().all(is_tag_char));
+    if valid {
+        open
+    } else {
+        n
     }
 }
 
-fn is_tag_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '%')
+/// Colour of a TODO keyword: open states stand out, closed ones recede.
+fn todo_style(keyword: &str) -> Style {
+    let style = Style::default();
+    match keyword {
+        "TODO" => style.fg(Color::LightRed).add_modifier(Modifier::BOLD),
+        "NEXT" | "DOING" => style.fg(Color::LightYellow).add_modifier(Modifier::BOLD),
+        "WAITING" | "HOLD" => style.fg(Color::LightMagenta),
+        "DONE" => style.fg(Color::Green),
+        _ => style.fg(Color::DarkGray),
+    }
 }
 
 fn heading_color(level: usize) -> Color {
@@ -1234,5 +1210,7 @@ mod tests {
         assert_eq!(tag_col("* Title"), "* Title".len());
         assert_eq!(tag_col("* Title :foo"), "* Title :foo".len());
         assert_eq!(tag_col("* Title foo:bar:"), "* Title foo:bar:".len());
+        assert_eq!(tag_col("* Title :a::b:"), "* Title :a::b:".len());
+        assert_eq!(tag_col("* :tag:"), "* :tag:".len());
     }
 }

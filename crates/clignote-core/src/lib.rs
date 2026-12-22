@@ -6,5 +6,5 @@ pub mod parser;
 pub mod serializer;
 
 pub use document::*;
-pub use parser::parse;
+pub use parser::{is_tag_char, parse, TODO_KEYWORDS};
 pub use serializer::serialize;
