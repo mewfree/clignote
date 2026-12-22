@@ -39,8 +39,35 @@ fn next_word_col(line: &str, col: usize) -> usize {
     char_len(line) - char_len(after_word.trim_start())
 }
 
-/// Buffer state saved for undo/redo: lines, cursor row, cursor col.
-type Snapshot = (Vec<String>, usize, usize);
+/// Lengths of the common prefix and of the common suffix after it.
+fn common_ends(a: &[String], b: &[String]) -> (usize, usize) {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a.iter().rev().zip(b.iter().rev());
+    (prefix, suffix.take_while(|(x, y)| x == y).count())
+}
+
+/// One undo/redo step: put `lines` back in place of `replaced`. Only the lines
+/// that changed are kept, so history stays small in big files.
+struct Edit {
+    replaced: Range<usize>,
+    lines: Vec<String>,
+    /// Cursor (row, col) to restore.
+    cursor: (usize, usize),
+}
+
+impl Edit {
+    /// The step that turns `after` back into `before`.
+    fn reverting(mut before: Vec<String>, after: &[String], cursor: (usize, usize)) -> Self {
+        let (prefix, suffix) = common_ends(&before, after);
+        before.truncate(before.len() - suffix);
+        Self {
+            replaced: prefix..after.len() - suffix,
+            lines: before.split_off(prefix),
+            cursor,
+        }
+    }
+}
 
 /// One editor pane: its own buffer, cursor, and viewport.
 pub struct Pane {
@@ -60,8 +87,11 @@ pub struct Pane {
     diff_stale: bool,
     /// HEAD content fetched on open/save; used for real-time in-memory diff.
     head_lines: Option<Vec<String>>,
-    undo_stack: Vec<Snapshot>,
-    redo_stack: Vec<Snapshot>,
+    /// Lines and cursor from before the edit in progress. Becomes an [`Edit`]
+    /// on `undo_stack` once the next edit (or an undo) begins.
+    before_edit: Option<(Vec<String>, (usize, usize))>,
+    undo_stack: Vec<Edit>,
+    redo_stack: Vec<Edit>,
     /// True while an insert session has already recorded its undo snapshot,
     /// so a run of typing undoes as one step.
     insert_open: bool,
@@ -121,6 +151,7 @@ impl Pane {
             git_diff: Vec::new(),
             diff_stale: true,
             head_lines: None,
+            before_edit: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             insert_open: false,
@@ -351,12 +382,12 @@ impl Pane {
                     // screen row fits.
                     let segs = self.row_segments(self.cursor_row);
                     let in_row = self.cursor_segment(&segs);
-                    while self.viewport_top < self.cursor_row
-                        && self.screen_rows_between(&ranges, self.viewport_top, self.cursor_row)
+                    let mut used =
+                        self.screen_rows_between(&ranges, self.viewport_top, self.cursor_row)
                             + in_row
-                            + 1
-                            > height
-                    {
+                            + 1;
+                    while self.viewport_top < self.cursor_row && used > height {
+                        used -= self.row_height(self.viewport_top);
                         match fold::next_visible(&ranges, self.lines.len(), self.viewport_top) {
                             Some(next) => self.viewport_top = next,
                             None => break,
@@ -533,24 +564,35 @@ impl Pane {
 
     // ── Undo ──────────────────────────────────────────────────────────────────
 
-    fn current_snapshot(&self) -> Snapshot {
-        (self.lines.clone(), self.cursor_row, self.cursor_col)
-    }
-
-    fn restore(&mut self, (lines, row, col): Snapshot) {
-        if lines.len() != self.lines.len() {
+    /// Apply `edit` and return the step that reverses it.
+    fn apply_edit(&mut self, edit: Edit) -> Edit {
+        let start = edit.replaced.start;
+        let end = start + edit.lines.len();
+        if edit.replaced.len() != edit.lines.len() {
             self.folds.clear();
         }
-        self.lines = lines;
-        self.cursor_row = row;
-        self.cursor_col = col;
+        let inverse = Edit {
+            lines: self.lines.splice(edit.replaced, edit.lines).collect(),
+            replaced: start..end,
+            cursor: (self.cursor_row, self.cursor_col),
+        };
+        (self.cursor_row, self.cursor_col) = edit.cursor;
         self.mark_edited();
+        inverse
+    }
+
+    /// Move the edit in progress, if any, onto the undo stack.
+    fn finish_edit(&mut self) {
+        if let Some((lines, cursor)) = self.before_edit.take() {
+            self.undo_stack
+                .push(Edit::reverting(lines, &self.lines, cursor));
+        }
     }
 
     /// Record the state before a discrete edit. Invalidates redo history.
     fn snapshot(&mut self) {
-        let snap = self.current_snapshot();
-        self.undo_stack.push(snap);
+        self.finish_edit();
+        self.before_edit = Some((self.lines.clone(), (self.cursor_row, self.cursor_col)));
         self.redo_stack.clear();
         self.insert_open = false;
     }
@@ -571,23 +613,22 @@ impl Pane {
 
     pub fn undo(&mut self) -> bool {
         self.end_insert();
-        let Some(prev) = self.undo_stack.pop() else {
+        self.finish_edit();
+        let Some(edit) = self.undo_stack.pop() else {
             return false;
         };
-        let current = self.current_snapshot();
-        self.redo_stack.push(current);
-        self.restore(prev);
+        let inverse = self.apply_edit(edit);
+        self.redo_stack.push(inverse);
         true
     }
 
     pub fn redo(&mut self) -> bool {
         self.end_insert();
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(edit) = self.redo_stack.pop() else {
             return false;
         };
-        let current = self.current_snapshot();
-        self.undo_stack.push(current);
-        self.restore(next);
+        let inverse = self.apply_edit(edit);
+        self.undo_stack.push(inverse);
         true
     }
 
@@ -1342,6 +1383,39 @@ mod tests {
         assert!(p.undo());
         assert_eq!(p.lines[0], "");
         assert!(!p.undo());
+    }
+
+    #[test]
+    fn undo_and_redo_walk_through_every_state() {
+        let mut p = pane_with_doc(DOC);
+        let edits: [fn(&mut Pane); 9] = [
+            |p| drop(p.delete_line()),
+            |p| p.paste_lines_after(&["* n1".into(), "n2".into()]),
+            |p| assert!(p.apply_structure(StructureOp::MoveDown).is_ok()),
+            |p| assert!(p.apply_structure(StructureOp::DemoteSubtree).is_ok()),
+            |p| p.delete_char_at_cursor(),
+            |p| p.open_line_above(),
+            |p| type_str(p, "é x"),
+            |p| p.insert_newline(),
+            |p| drop(p.delete_lines(0, 99)),
+        ];
+        let mut states = vec![p.lines.clone()];
+        for edit in edits {
+            edit(&mut p);
+            p.end_insert();
+            states.push(p.lines.clone());
+        }
+        states.dedup();
+        for want in states.iter().rev().skip(1) {
+            while p.lines != *want {
+                assert!(p.undo());
+            }
+        }
+        for want in &states[1..] {
+            while p.lines != *want {
+                assert!(p.redo());
+            }
+        }
     }
 
     #[test]
