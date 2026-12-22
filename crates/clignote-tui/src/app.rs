@@ -655,8 +655,8 @@ impl App {
             }
             KeyCode::Tab => self.message = Some(self.pane_mut().cycle_fold()),
             KeyCode::BackTab => self.message = Some(self.pane_mut().cycle_global_fold()),
-            KeyCode::Char('n') => self.next_search_match(),
-            KeyCode::Char('N') => self.prev_search_match(),
+            KeyCode::Char('n') => self.step_search_match(true),
+            KeyCode::Char('N') => self.step_search_match(false),
 
             // ── Org-mode ──────────────────────────────────────────────────────
             KeyCode::Enter => {
@@ -921,6 +921,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.restore_search_origin();
+                self.search_buf.clear();
                 self.search_matches.clear();
                 self.mode = Mode::Normal;
             }
@@ -930,11 +931,11 @@ impl App {
             }
             KeyCode::Backspace => {
                 self.search_buf.pop();
-                self.recompute_search(true);
+                self.update_search();
             }
             KeyCode::Char(c) => {
                 self.search_buf.push(c);
-                self.recompute_search(false);
+                self.update_search();
             }
             _ => {}
         }
@@ -954,67 +955,63 @@ impl App {
         }
     }
 
-    /// Recompute `search_matches` from the current `search_buf` and jump to
-    /// the nearest match at or after `search_origin`.  When `from_origin` is
-    /// true the match index resets from the origin even if the query shrank.
-    fn recompute_search(&mut self, from_origin: bool) {
-        if self.search_buf.is_empty() {
-            self.search_matches.clear();
+    /// Fill `search_matches` with every occurrence of `search_buf` in the
+    /// active pane.
+    fn find_matches(&mut self) {
+        self.search_matches.clear();
+        self.search_match_idx = 0;
+        let query = self.search_buf.as_str();
+        if query.is_empty() {
+            return;
+        }
+        for (row, line) in self.panes[self.active_pane].lines.iter().enumerate() {
+            let cols = line
+                .match_indices(query)
+                .map(|(byte, _)| (row, line[..byte].chars().count()));
+            self.search_matches.extend(cols);
+        }
+    }
+
+    /// Search as the query is typed: jump to the nearest match at or after
+    /// where the search started, wrapping to the top.
+    fn update_search(&mut self) {
+        self.find_matches();
+        if self.search_matches.is_empty() {
             self.restore_search_origin();
             return;
         }
-        let query = self.search_buf.as_str();
-        self.search_matches = self.panes[self.active_pane]
-            .lines
-            .iter()
-            .enumerate()
-            .flat_map(|(row, line)| line.match_indices(query).map(move |(col, _)| (row, col)))
-            .collect();
-
-        if self.search_matches.is_empty() {
-            return;
-        }
-        if from_origin || self.search_match_idx >= self.search_matches.len() {
-            let (or, oc) = self.search_origin;
-            self.search_match_idx = self
-                .search_matches
-                .iter()
-                .position(|&(r, c)| r > or || (r == or && c >= oc))
-                .unwrap_or(0);
-        }
+        let next = self
+            .search_matches
+            .partition_point(|&m| m < self.search_origin);
+        self.search_match_idx = next % self.search_matches.len();
         self.jump_to_current_match();
     }
 
     fn jump_to_current_match(&mut self) {
         if let Some(&(row, col)) = self.search_matches.get(self.search_match_idx) {
             let pane = self.pane_mut();
-            if row >= pane.lines.len() {
-                return;
-            }
             pane.reveal(row);
             pane.cursor_row = row;
             pane.cursor_col = col;
         }
     }
 
-    fn next_search_match(&mut self) {
-        if self.search_matches.is_empty() {
+    /// `n` / `N`: go to the match after or before the cursor, wrapping around.
+    /// The buffer is searched afresh since it may have changed.
+    fn step_search_match(&mut self, forward: bool) {
+        self.find_matches();
+        let len = self.search_matches.len();
+        if len == 0 {
             self.report_if_no_matches();
             return;
         }
-        self.search_match_idx = (self.search_match_idx + 1) % self.search_matches.len();
-        self.jump_to_current_match();
-    }
-
-    fn prev_search_match(&mut self) {
-        if self.search_matches.is_empty() {
-            self.report_if_no_matches();
-            return;
-        }
-        self.search_match_idx = self
-            .search_match_idx
-            .checked_sub(1)
-            .unwrap_or(self.search_matches.len() - 1);
+        let cursor = (self.pane().cursor_row, self.pane().cursor_col);
+        self.search_match_idx = if forward {
+            self.search_matches.partition_point(|&m| m <= cursor) % len
+        } else {
+            let before = self.search_matches.partition_point(|&m| m < cursor);
+            (before + len - 1) % len
+        };
         self.jump_to_current_match();
     }
 
@@ -1077,7 +1074,7 @@ impl App {
         let new_idx = self.panes.len();
         self.panes.push(new_pane);
         self.layout.split_leaf(self.active_pane, new_idx, dir);
-        self.active_pane = new_idx; // focus the new pane
+        self.set_active_pane(new_idx);
     }
 
     fn close_active_pane(&mut self) {
@@ -1095,6 +1092,7 @@ impl App {
         self.layout.renumber_after_removal(closed);
         self.panes.remove(closed);
         self.active_pane = closed.min(self.panes.len() - 1);
+        self.search_matches.clear();
     }
 
     /// Focus pane `idx`. Search matches are positions in the previously
@@ -1184,6 +1182,7 @@ impl App {
             self.record_buffer(p);
         }
         self.panes[self.active_pane] = pane;
+        self.search_matches.clear();
         self.visual_anchor = None;
         self.key_seq.clear();
         self.mode = Mode::Normal;
@@ -1675,4 +1674,51 @@ fn git_commit_push(path: &std::path::Path, message: &str) -> Result<String, Stri
     } else {
         "nothing to commit, pushed".into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with(text: &str) -> App {
+        let mut app = App::new(None).unwrap();
+        app.pane_mut().lines = text.lines().map(str::to_owned).collect();
+        app
+    }
+
+    /// Type `keys`; `\n` is Enter and `\x1b` is Esc.
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            app.handle_key(KeyEvent::from(code));
+        }
+    }
+
+    fn cursor(app: &App) -> (usize, usize) {
+        (app.pane().cursor_row, app.pane().cursor_col)
+    }
+
+    #[test]
+    fn search_starts_from_the_cursor_and_wraps() {
+        let mut app = app_with("foo\nx\nfoo\nfoo");
+        app.pane_mut().cursor_row = 1;
+        press(&mut app, "/foo\n");
+        assert_eq!(cursor(&app), (2, 0));
+        press(&mut app, "nn");
+        assert_eq!(cursor(&app), (0, 0));
+        press(&mut app, "N");
+        assert_eq!(cursor(&app), (3, 0));
+    }
+
+    #[test]
+    fn next_match_ignores_text_deleted_since_the_search() {
+        let mut app = app_with("a\nlong line with foo\nb\né foo");
+        press(&mut app, "/foo\n");
+        press(&mut app, "xn");
+        assert_eq!(cursor(&app), (3, 2));
+    }
 }
