@@ -5,16 +5,6 @@
 
 use std::fmt::Write;
 
-const WEEKDAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Piece {
     Year,
@@ -110,19 +100,6 @@ impl Date {
         Some(Self { year, month, day })
     }
 
-    /// Day name, computed with Sakamoto's algorithm.
-    pub fn weekday(self) -> &'static str {
-        const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-        let y = if self.month < 3 {
-            self.year - 1
-        } else {
-            self.year
-        };
-        let idx = (y + y / 4 - y / 100 + y / 400 + T[(self.month - 1) as usize] + self.day as i32)
-            .rem_euclid(7);
-        WEEKDAYS[idx as usize]
-    }
-
     /// Daily journal file name, e.g. `20260305.org` for the default format.
     pub fn file_name(self, fmt: &FileFormat) -> String {
         let mut out = String::new();
@@ -212,13 +189,6 @@ mod tests {
         assert!(Date::new(2026, 13, 1).is_none());
         assert!(Date::new(2026, 4, 31).is_none());
         assert!(Date::new(2026, 1, 0).is_none());
-    }
-
-    #[test]
-    fn weekday_known_dates() {
-        assert_eq!(d(2026, 10, 14).weekday(), "Wednesday");
-        assert_eq!(d(2000, 1, 1).weekday(), "Saturday");
-        assert_eq!(d(2024, 2, 29).weekday(), "Thursday");
     }
 
     #[test]

@@ -102,12 +102,6 @@ fn serialize_block(out: &mut String, block: &Block) {
     }
 }
 
-pub fn serialize_inlines(inlines: &[Inline]) -> String {
-    let mut out = String::new();
-    write_inlines(&mut out, inlines);
-    out
-}
-
 /// Append `inner` to `out`, delimited by `marker` on both sides.
 fn write_wrapped(out: &mut String, marker: char, inner: &[Inline]) {
     out.push(marker);
