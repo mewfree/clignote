@@ -1,9 +1,11 @@
 pub mod app;
+mod completion;
 pub mod config;
 pub mod fold;
 pub mod git;
 pub mod journal;
 pub mod keymap;
+pub mod layout;
 mod links;
 pub mod pane;
 pub mod picker;

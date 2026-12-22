@@ -7,8 +7,9 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{App, LineNumbers, Mode, PaneLayout, SplitDir};
+use crate::app::{App, LineNumbers, Mode};
 use crate::git::LineStatus;
+use crate::layout::{PaneLayout, SplitDir};
 use crate::links;
 use crate::pane::{scroll_into_view, Pane};
 use crate::wrap::{self, WrapState};
@@ -528,23 +529,17 @@ fn render_pane(
     // Terminal cursor position (for blinking cursor in Insert)
     if is_active {
         let indent = pane.row_indent(pane.cursor_row);
-        let (seg, seg_start) = if wrapping {
+        let (seg, col) = if wrapping {
             let segs = pane.row_segments(pane.cursor_row);
-            let seg = segs
-                .iter()
-                .position(|r| pane.cursor_col < r.end)
-                .unwrap_or(segs.len() - 1);
-            (seg, segs[seg].start)
+            let seg = pane.cursor_segment(&segs);
+            let in_seg = pane.cursor_col.saturating_sub(segs[seg].start);
+            (seg, indent + in_seg)
         } else {
-            (0, pane.viewport_left.saturating_sub(indent))
+            let col = indent + pane.cursor_col;
+            (0, col.saturating_sub(pane.viewport_left))
         };
         if let Some(offset) = layout.iter().position(|&e| e == (pane.cursor_row, seg)) {
             let screen_row = content_area.y + offset as u16;
-            let col = if wrapping {
-                indent + pane.cursor_col.saturating_sub(seg_start)
-            } else {
-                (indent + pane.cursor_col).saturating_sub(pane.viewport_left)
-            };
             let screen_col = content_area.x + col as u16;
             frame.set_cursor_position((screen_col, screen_row));
         }

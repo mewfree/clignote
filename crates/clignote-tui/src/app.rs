@@ -3,9 +3,12 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use crate::completion::{path_completions, split_file_command};
 use crate::config::Config;
+use crate::git::CommitJob;
 use crate::journal;
 use crate::keymap::{self, Action, MatchResult, PaneDir};
+use crate::layout::{PaneLayout, SplitDir};
 use crate::pane::Pane;
 use crate::picker::{self, Picker};
 use crate::structure::StructureOp;
@@ -17,65 +20,6 @@ struct CompletionState {
     cmd_prefix: String,
     candidates: Vec<String>,
     idx: usize,
-}
-
-/// List filesystem entries whose names start with `partial`'s basename,
-/// searching in `partial`'s directory (or `.` if there is none).
-fn path_completions(partial: &str) -> Vec<String> {
-    let (search_dir, name_prefix): (PathBuf, &str) = if partial.ends_with('/') {
-        (PathBuf::from(partial), "")
-    } else {
-        let p = Path::new(partial);
-        let dir = match p.parent() {
-            Some(d) if d != Path::new("") => d.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        (dir, p.file_name().and_then(|n| n.to_str()).unwrap_or(""))
-    };
-    let bare_cwd = search_dir == Path::new(".") && !partial.starts_with("./");
-    // Avoid a doubled slash when `partial` already ended in one.
-    let dir_prefix = search_dir.to_string_lossy();
-    let dir_prefix = dir_prefix.trim_end_matches('/');
-
-    let mut results: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&search_dir) {
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            // Skip hidden entries unless the user is explicitly typing a dot
-            if name.starts_with('.') && !name_prefix.starts_with('.') {
-                continue;
-            }
-            if !name.starts_with(name_prefix) {
-                continue;
-            }
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            let slash = if is_dir { "/" } else { "" };
-            // Reconstruct the full path string to return
-            results.push(if bare_cwd {
-                format!("{name}{slash}")
-            } else {
-                format!("{dir_prefix}/{name}{slash}")
-            });
-        }
-    }
-    // Directories first, then alphabetically within each group
-    results.sort_by(|a, b| b.ends_with('/').cmp(&a.ends_with('/')).then(a.cmp(b)));
-    results
-}
-
-/// Split a file-opening command like `"e notes/foo"` into `("e ", "notes/foo")`.
-/// Returns `None` if the command doesn't take a file argument.
-fn split_file_command(cmd: &str) -> Option<(String, String)> {
-    for verb in &["edit!", "edit", "e!", "e", "w"] {
-        if let Some(rest) = cmd.strip_prefix(verb) {
-            if rest.is_empty() || rest.starts_with(' ') {
-                return Some((format!("{verb} "), rest.trim().to_string()));
-            }
-        }
-    }
-    None
 }
 
 // ── Mode ──────────────────────────────────────────────────────────────────────
@@ -120,96 +64,6 @@ impl Mode {
 pub struct BrowseEntry {
     pub name: String,
     pub is_dir: bool,
-}
-
-// ── Window layout tree ──────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitDir {
-    /// Horizontal dividing line — panes stacked top/bottom (vim's `:split`, `C-w s`).
-    Horizontal,
-    /// Vertical dividing line — panes side by side (vim's `:vsplit`, `C-w v`).
-    Vertical,
-}
-
-/// Recursive window tree. Leaves hold an index into `App::panes`; splits nest
-/// freely so hsplit and vsplit can combine (e.g. one tall pane on the left,
-/// two stacked panes on the right) and any number of panes is supported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PaneLayout {
-    Leaf(usize),
-    Split {
-        dir: SplitDir,
-        children: Vec<PaneLayout>,
-    },
-}
-
-impl PaneLayout {
-    /// Pane indices in left-to-right / top-to-bottom tree order.
-    pub fn leaves(&self) -> Vec<usize> {
-        let mut out = Vec::new();
-        self.collect_leaves(&mut out);
-        out
-    }
-
-    fn collect_leaves(&self, out: &mut Vec<usize>) {
-        match self {
-            PaneLayout::Leaf(idx) => out.push(*idx),
-            PaneLayout::Split { children, .. } => {
-                for c in children {
-                    c.collect_leaves(out);
-                }
-            }
-        }
-    }
-
-    /// Replace the leaf holding `target` with a new split of `[target, new_idx]`.
-    fn split_leaf(&mut self, target: usize, new_idx: usize, dir: SplitDir) -> bool {
-        match self {
-            PaneLayout::Leaf(idx) if *idx == target => {
-                *self = PaneLayout::Split {
-                    dir,
-                    children: vec![PaneLayout::Leaf(target), PaneLayout::Leaf(new_idx)],
-                };
-                true
-            }
-            PaneLayout::Leaf(_) => false,
-            PaneLayout::Split { children, .. } => children
-                .iter_mut()
-                .any(|c| c.split_leaf(target, new_idx, dir)),
-        }
-    }
-
-    /// Remove the leaf holding `target`, collapsing any split left with a
-    /// single child so the tree stays minimal.
-    fn remove_leaf(&mut self, target: usize) {
-        if let PaneLayout::Split { children, .. } = self {
-            children.retain(|c| c != &PaneLayout::Leaf(target));
-            for child in children.iter_mut() {
-                child.remove_leaf(target);
-            }
-            if children.len() == 1 {
-                *self = children.remove(0);
-            }
-        }
-    }
-
-    /// Decrement every leaf index greater than `removed_idx` by one, to stay
-    /// in sync after `App::panes.remove(removed_idx)`.
-    fn renumber_after_removal(&mut self, removed_idx: usize) {
-        match self {
-            PaneLayout::Leaf(idx) => {
-                if *idx > removed_idx {
-                    *idx -= 1;
-                }
-            }
-            PaneLayout::Split { children, .. } => {
-                for c in children.iter_mut() {
-                    c.renumber_after_removal(removed_idx);
-                }
-            }
-        }
-    }
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -1536,22 +1390,9 @@ impl App {
             return;
         };
         let msg = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (job_path, job_msg) = (path.clone(), msg.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(git_commit_push(&job_path, &job_msg));
-        });
-        self.commit_job = Some(CommitJob {
-            rx,
-            started: std::time::Instant::now(),
-            saved,
-            msg,
-            path,
-        });
+        self.commit_job = Some(CommitJob::start(path, msg, saved));
     }
 
-    /// Collect a finished commit-and-push. Returns `true` when the job just
-    /// completed (the screen needs a redraw either way while one is running).
     /// Display the which-key hint for the pending key sequence, if any.
     pub fn show_pending_hint(&mut self) {
         self.hint_due = None;
@@ -1564,14 +1405,11 @@ impl App {
         self.hint_shown = true;
     }
 
+    /// Collect a finished commit-and-push. Returns `true` when the job just
+    /// completed (the screen needs a redraw either way while one is running).
     pub fn poll_commit_job(&mut self) -> bool {
-        let Some(job) = &self.commit_job else {
+        let Some(outcome) = self.commit_job.as_ref().and_then(CommitJob::poll) else {
             return false;
-        };
-        let result = match job.rx.try_recv() {
-            Ok(r) => r,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("git job died".to_string()),
         };
         let Some(job) = self.commit_job.take() else {
             return false;
@@ -1583,10 +1421,7 @@ impl App {
                 pane.refresh_head_lines();
             }
         }
-        self.message = Some(match result {
-            Ok(out) => format!("{}; {out} ({})", job.saved, job.msg),
-            Err(e) => format!("{}; git: {e}", job.saved),
-        });
+        self.message = Some(outcome);
         true
     }
 
@@ -1608,72 +1443,6 @@ impl App {
         };
         Some((sr, sc, er, ec, line_wise))
     }
-}
-
-/// A commit-and-push running on a worker thread.
-pub struct CommitJob {
-    rx: std::sync::mpsc::Receiver<Result<String, String>>,
-    started: std::time::Instant,
-    saved: String,
-    msg: String,
-    path: PathBuf,
-}
-
-impl CommitJob {
-    /// A spinner frame plus elapsed seconds, e.g. `⠹ committing and pushing… 3s`.
-    pub fn spinner_line(&self) -> String {
-        const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let elapsed = self.started.elapsed();
-        let frame = (elapsed.as_millis() / 100) as usize % FRAMES.len();
-        format!(
-            "{} committing and pushing… {}s",
-            FRAMES[frame],
-            elapsed.as_secs()
-        )
-    }
-}
-
-/// Run `git` in `dir`, returning trimmed stdout or a stderr-based error.
-fn git(dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let err = if err.trim().is_empty() {
-            String::from_utf8_lossy(&out.stdout)
-        } else {
-            err
-        };
-        Err(err.trim().lines().next().unwrap_or("failed").to_string())
-    }
-}
-
-/// Stage and commit `path` (skipped when unchanged), then push.
-fn git_commit_push(path: &std::path::Path, message: &str) -> Result<String, String> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let file = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .ok_or("invalid file name")?;
-    git(dir, &["add", "--", file])?;
-    let committed = git(dir, &["diff", "--cached", "--quiet", "--", file]).is_err();
-    if committed {
-        git(dir, &["commit", "-m", message, "--", file])?;
-    }
-    git(dir, &["push"]).or_else(|_| git(dir, &["push", "origin", "HEAD"]))?;
-    Ok(if committed {
-        "committed and pushed".into()
-    } else {
-        "nothing to commit, pushed".into()
-    })
 }
 
 #[cfg(test)]

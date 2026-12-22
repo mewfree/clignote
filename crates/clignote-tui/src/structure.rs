@@ -131,42 +131,42 @@ pub struct ListContinuation {
     pub empty: bool,
 }
 
+/// Byte offset just after the bullet (`- `, `+ `, `1. `) of a list item.
+pub fn bullet_end(line: &str) -> Option<usize> {
+    let tail = line.trim_start();
+    let indent = line.len() - tail.len();
+    if tail.starts_with("- ") || tail.starts_with("+ ") {
+        return Some(indent + 2);
+    }
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && tail[digits..].starts_with(". ")).then_some(indent + digits + 2)
+}
+
 /// Parse `line` as a list item (`-`, `+`, `N.`), if it is one.
 pub fn list_continuation(line: &str) -> Option<ListContinuation> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    let tail = &line[indent..];
-
-    let (bullet_len, next_bullet) = if tail.starts_with("- ") || tail.starts_with("+ ") {
-        (2, tail[..1].to_string())
-    } else {
-        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || !tail[digits..].starts_with(". ") {
-            return None;
-        }
-        let n: u64 = tail[..digits].parse().ok()?;
-        (digits + 2, format!("{}.", n + 1))
+    let text_at = bullet_end(line)?;
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let bullet = line[indent.len()..text_at].trim_end();
+    let next_bullet = match bullet.strip_suffix('.') {
+        Some(number) => format!("{}.", number.parse::<u64>().ok()?.checked_add(1)?),
+        None => bullet.to_string(),
     };
 
-    let after = &tail[bullet_len..];
-    let checkbox = after.len() >= 3
-        && after.starts_with('[')
-        && after[1..].starts_with([' ', 'X', 'x', '-'])
-        && after[2..].starts_with(']')
-        && (after.len() == 3 || after[3..].starts_with(' '));
-    let cb_len = if checkbox {
-        // "[ ]" plus its trailing space, when present.
-        if after.len() > 3 {
-            4
-        } else {
-            3
-        }
-    } else {
-        0
+    // "[ ]" plus its trailing space, when present.
+    let after = &line[text_at..];
+    let checkbox = ["[ ]", "[X]", "[x]", "[-]"]
+        .iter()
+        .find_map(|cb| after.strip_prefix(cb))
+        .filter(|rest| rest.is_empty() || rest.starts_with(' '));
+    let cb_len = match checkbox {
+        Some("") => 3,
+        Some(_) => 4,
+        None => 0,
     };
 
-    let own_len = indent + bullet_len + cb_len;
-    let mut next_prefix = format!("{}{} ", " ".repeat(indent), next_bullet);
-    if checkbox {
+    let own_len = text_at + cb_len;
+    let mut next_prefix = format!("{indent}{next_bullet} ");
+    if checkbox.is_some() {
         next_prefix.push_str("[ ] ");
     }
     Some(ListContinuation {
@@ -261,6 +261,9 @@ mod tests {
         let c = list_continuation("  3. third").unwrap();
         assert_eq!(c.next_prefix, "  4. ");
         assert_eq!(c.own_len, 5);
+
+        let c = list_continuation("\t- tabbed").unwrap();
+        assert_eq!(c.next_prefix, "\t- ");
 
         let c = list_continuation("- [X] done").unwrap();
         assert_eq!(c.next_prefix, "- [ ] ");
