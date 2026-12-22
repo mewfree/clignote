@@ -24,7 +24,7 @@ pub struct WrapState {
 /// Which chars survive concealing links, or `None` if the line has no links.
 /// Dropped: the `[[`, the URL and `][` of a described link, and the closing `]]`.
 pub fn conceal_mask(chars: &[char]) -> Option<Vec<bool>> {
-    let found = links::find_links(chars, '[', ']');
+    let found = links::find_links(chars);
     if found.is_empty() {
         return None;
     }

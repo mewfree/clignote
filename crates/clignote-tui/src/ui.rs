@@ -82,7 +82,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         let search = if is_active {
             SearchView {
                 matches: &app.search_matches,
-                query_len: app.search_buf.len(),
+                query_len: app.search_buf.chars().count(),
                 current_idx: Some(app.search_match_idx),
             }
         } else {
@@ -719,7 +719,7 @@ fn apply_link_styles(chars: &[char], styles: &mut [Style]) {
         .fg(Color::Cyan)
         .add_modifier(Modifier::UNDERLINED);
 
-    for link in links::find_links(chars, '[', ']') {
+    for link in links::find_links(chars) {
         let text = link.text();
         styles[link.start..text.start].fill(dim);
         styles[text.clone()].fill(desc_style);
