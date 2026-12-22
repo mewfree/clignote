@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -100,6 +101,9 @@ pub struct Pane {
     wrap: Option<WrapState>,
     /// Indent body text under headings (display only), set by the renderer.
     indent: bool,
+    /// Last `(row, heading level above it)` looked up by `level_above`, so the
+    /// rows of a screenful don't each scan back to their heading.
+    level_hint: Cell<Option<(usize, usize)>>,
 }
 
 impl Pane {
@@ -158,6 +162,7 @@ impl Pane {
             folds: Folds::default(),
             wrap: None,
             indent: false,
+            level_hint: Cell::new(None),
         }
     }
 
@@ -165,6 +170,7 @@ impl Pane {
     fn mark_edited(&mut self) {
         self.modified = true;
         self.diff_stale = true;
+        self.level_hint.set(None);
     }
 
     /// Bring `git_diff` up to date if anything changed. Called on every render
@@ -220,6 +226,23 @@ impl Pane {
     /// Set by the renderer each frame: indent body text under headings.
     pub fn set_indent(&mut self, on: bool) {
         self.indent = on;
+        self.level_hint.set(None);
+    }
+
+    /// Level of the nearest heading above `row`, or 0 if there is none.
+    fn level_above(&self, row: usize) -> usize {
+        let (known_row, known_level) = self
+            .level_hint
+            .get()
+            .filter(|&(r, _)| r <= row)
+            .unwrap_or((0, 0));
+        let level = self.lines[known_row..row]
+            .iter()
+            .rev()
+            .find_map(|l| fold::heading_level(l))
+            .unwrap_or(known_level);
+        self.level_hint.set(Some((row, level)));
+        level
     }
 
     /// Display-only indent of buffer row `row`: body lines sit one column
@@ -230,11 +253,7 @@ impl Pane {
         if !self.indent || fold::heading_level(&self.lines[row]).is_some() {
             return 0;
         }
-        let level = self.lines[..row]
-            .iter()
-            .rev()
-            .find_map(|l| fold::heading_level(l))
-            .unwrap_or(0);
+        let level = self.level_above(row);
         let indent = if level == 0 { 0 } else { level + 1 };
         match self.wrap {
             Some(w) => indent.min(w.width / 2),
