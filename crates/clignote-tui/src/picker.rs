@@ -1,6 +1,7 @@
 //! Fuzzy file picker (`SPC f f`, `SPC SPC`): project file discovery,
 //! subsequence scoring and the picker's selection state.
 
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 /// Upper bound on files collected, so a huge tree can't stall the UI.
@@ -54,51 +55,53 @@ pub fn collect_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Score `query` against `text` as a case-insensitive subsequence (smart
-/// case: an uppercase letter in the query makes it case-sensitive).
-/// Higher is better; `None` when the query isn't a subsequence.
-fn score_subsequence(query: &[char], text: &[char], smart_case: bool) -> Option<i32> {
-    let eq = |q: char, t: char| {
-        if smart_case {
-            q == t
-        } else {
-            q.to_lowercase().eq(t.to_lowercase())
-        }
-    };
+/// Score `query` against `text` as a subsequence. Higher is better; `None`
+/// when the query isn't a subsequence. With `ignore_case` the query must
+/// already be lowercase.
+fn score_subsequence(query: &[char], text: &str, ignore_case: bool) -> Option<i32> {
+    let mut chars = text.chars().enumerate();
     let mut score = 0;
-    let mut ti = 0;
+    let mut prev_char = None;
     let mut prev_match: Option<usize> = None;
     for &q in query {
-        let found = (ti..text.len()).find(|&i| eq(q, text[i]))?;
-        let at_boundary = found == 0 || matches!(text[found - 1], '/' | '_' | '-' | '.' | ' ');
+        let found = loop {
+            let (i, t) = chars.next()?;
+            let before = prev_char.replace(t);
+            if q == t || (ignore_case && t.to_lowercase().eq([q])) {
+                if matches!(before, None | Some('/' | '_' | '-' | '.' | ' ')) {
+                    score += 8;
+                }
+                break i;
+            }
+        };
         score += 1;
-        if at_boundary {
-            score += 8;
-        }
         match prev_match {
             Some(p) if found == p + 1 => score += 10,
             Some(p) => score -= (found - p - 1).min(8) as i32,
             None => score -= found.min(8) as i32,
         }
         prev_match = Some(found);
-        ti = found + 1;
     }
     Some(score)
 }
 
-/// Fuzzy score of `query` against a relative path. Matching inside the file
-/// name is preferred over matching across directories.
+/// Fuzzy score of `query` against a relative path, case-insensitive unless the
+/// query has an uppercase letter (smart case). Matching inside the file name
+/// is preferred over matching across directories.
 pub fn fuzzy_score(query: &str, path: &str) -> Option<i32> {
+    score_path(&query.chars().collect::<Vec<_>>(), path)
+}
+
+fn score_path(query: &[char], path: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    let q: Vec<char> = query.chars().collect();
-    let smart_case = q.iter().any(|c| c.is_uppercase());
-    let full: Vec<char> = path.chars().collect();
-    let name_start = path.rfind('/').map_or(0, |i| path[..=i].chars().count());
-    let in_name = score_subsequence(&q, &full[name_start..], smart_case).map(|s| s + 20);
-    let in_path = score_subsequence(&q, &full, smart_case);
-    in_name.into_iter().chain(in_path).max()
+    let ignore_case = !query.iter().any(|c| c.is_uppercase());
+    // A path that doesn't match as a whole can't match in its file name.
+    let in_path = score_subsequence(query, path, ignore_case)?;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let in_name = score_subsequence(query, name, ignore_case).map(|s| s + 20);
+    Some(in_name.map_or(in_path, |s| s.max(in_path)))
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -128,21 +131,16 @@ impl Picker {
     }
 
     pub fn refilter(&mut self) {
+        let query: Vec<char> = self.query.chars().collect();
         let mut scored: Vec<(i32, usize)> = self
             .files
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| fuzzy_score(&self.query, &p.to_string_lossy()).map(|s| (s, i)))
+            .filter_map(|(i, p)| score_path(&query, &p.to_string_lossy()).map(|s| (s, i)))
             .collect();
-        // Best score first; ties keep the (alphabetical) file order, shorter first.
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| {
-                let (la, lb) = (
-                    self.files[a.1].as_os_str().len(),
-                    self.files[b.1].as_os_str().len(),
-                );
-                la.cmp(&lb).then(a.1.cmp(&b.1))
-            })
+        // Best score first, then shorter paths, then the (alphabetical) file order.
+        scored.sort_unstable_by_key(|&(score, i)| {
+            (Reverse(score), self.files[i].as_os_str().len(), i)
         });
         self.results = scored.into_iter().map(|(_, i)| i).collect();
         self.selected = 0;
