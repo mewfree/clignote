@@ -422,7 +422,7 @@ fn render_pane(
     }));
     pane.set_indent(pane_ctx.indent);
     pane.scroll_to_cursor(height, width);
-    pane.recompute_git_diff();
+    pane.update_git_diff();
 
     // Screen rows as (buffer row, wrapped segment), skipping folded regions.
     let fold_ranges = pane.fold_ranges();
