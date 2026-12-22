@@ -91,7 +91,7 @@ impl Config {
     pub fn parse(text: &str, home: Option<&Path>) -> anyhow::Result<Self> {
         let raw: RawConfig = toml::from_str(text)?;
         let journal_file_format = match raw.journal.file_format {
-            Some(p) => FileFormat::parse(&p).map_err(|e| anyhow::anyhow!(e))?,
+            Some(p) => FileFormat::parse(&p)?,
             None => FileFormat::default(),
         };
         let defaults = Self::default();

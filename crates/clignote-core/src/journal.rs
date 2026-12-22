@@ -5,6 +5,15 @@
 
 use std::fmt::Write;
 
+/// Why a `file_format` pattern was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FormatError {
+    #[error("unsupported specifier %{0} in file_format (use %Y %m %d)")]
+    UnsupportedSpecifier(String),
+    #[error("file_format must contain %Y, %m and %d exactly once")]
+    MissingOrRepeated,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Piece {
     Year,
@@ -20,7 +29,7 @@ enum Piece {
 pub struct FileFormat(Vec<Piece>);
 
 impl FileFormat {
-    pub fn parse(pattern: &str) -> Result<Self, String> {
+    pub fn parse(pattern: &str) -> Result<Self, FormatError> {
         let mut pieces = Vec::new();
         let mut lit = String::new();
         let mut chars = pattern.chars();
@@ -38,9 +47,8 @@ impl FileFormat {
                     continue;
                 }
                 other => {
-                    return Err(format!(
-                        "unsupported specifier %{} in file_format (use %Y %m %d)",
-                        other.map(String::from).unwrap_or_default()
+                    return Err(FormatError::UnsupportedSpecifier(
+                        other.map(String::from).unwrap_or_default(),
                     ))
                 }
             };
@@ -54,7 +62,7 @@ impl FileFormat {
         }
         for want in [Piece::Year, Piece::Month, Piece::Day] {
             if pieces.iter().filter(|p| **p == want).count() != 1 {
-                return Err("file_format must contain %Y, %m and %d exactly once".into());
+                return Err(FormatError::MissingOrRepeated);
             }
         }
         Ok(Self(pieces))
