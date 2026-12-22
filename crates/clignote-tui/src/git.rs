@@ -37,28 +37,19 @@ pub fn get_head_lines(path: &Path) -> Option<Vec<String>> {
     Some(text.lines().map(str::to_owned).collect())
 }
 
-/// Diff `current` buffer lines against `head` (committed) lines.
+/// Diff the `new` buffer lines against `head` (committed) lines.
 ///
-/// Returns one `LineStatus` per line in `current`:
+/// Returns one `LineStatus` per line in `new`:
 /// - `Added`    — line did not exist in HEAD (pure insertion)
 /// - `Modified` — line is part of a hunk that replaced old content
 /// - `Unchanged` — line is identical in HEAD
 ///
 /// If `head` is `None` the file is new; every line is `Added`.
-pub fn diff_with_head(head: Option<&[String]>, current: &[String]) -> Vec<LineStatus> {
-    let Some(head) = head else {
-        return vec![LineStatus::Added; current.len()];
+pub fn diff_with_head(head: Option<&[String]>, new: &[String]) -> Vec<LineStatus> {
+    let Some(old) = head else {
+        return vec![LineStatus::Added; new.len()];
     };
 
-    let old: Vec<&str> = head.iter().map(String::as_str).collect();
-    let new: Vec<&str> = current.iter().map(String::as_str).collect();
-
-    lcs_classify(&old, &new)
-}
-
-// ── LCS-based line diff ───────────────────────────────────────────────────────
-
-fn lcs_classify(old: &[&str], new: &[&str]) -> Vec<LineStatus> {
     let m = old.len();
     let n = new.len();
     let mut result = vec![LineStatus::Unchanged; n];
@@ -164,4 +155,37 @@ fn lcs_classify(old: &[&str], new: &[&str]) -> Vec<LineStatus> {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One mark per line of `new`: `+` added, `~` modified, `.` unchanged.
+    fn marks(old: &str, new: &str) -> String {
+        let lines = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        diff_with_head(Some(&lines(old)), &lines(new))
+            .into_iter()
+            .map(|s| match s {
+                LineStatus::Added => '+',
+                LineStatus::Modified => '~',
+                LineStatus::Unchanged => '.',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn classifies_changed_lines() {
+        assert_eq!(marks("a b c", "a b c"), "...");
+        assert_eq!(marks("a b c", "a x b c"), ".+..");
+        assert_eq!(marks("a b c", "a x c"), ".~.");
+        assert_eq!(marks("a b c", "a c"), "..");
+        assert_eq!(marks("a b c d", "x a c y d"), "+..+.");
+    }
+
+    #[test]
+    fn untracked_file_is_all_added() {
+        let new = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(diff_with_head(None, &new), vec![LineStatus::Added; 2]);
+    }
 }

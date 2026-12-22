@@ -56,6 +56,8 @@ pub struct Pane {
     pub modified: bool,
     /// Per-line diff status vs the committed HEAD version.
     pub git_diff: Vec<LineStatus>,
+    /// The buffer or HEAD changed since `git_diff` was computed.
+    diff_stale: bool,
     /// HEAD content fetched on open/save; used for real-time in-memory diff.
     head_lines: Option<Vec<String>>,
     undo_stack: Vec<Snapshot>,
@@ -79,11 +81,9 @@ impl Pane {
             lines.push(String::new());
         }
         let head_lines = git::get_head_lines(path);
-        let git_diff = git::diff_with_head(head_lines.as_deref(), &lines);
         Ok(Self {
             lines,
             file_path: Some(path.to_path_buf()),
-            git_diff,
             head_lines,
             ..Self::empty()
         })
@@ -106,7 +106,7 @@ impl Pane {
         self.cursor_row = self.lines.len() - 1;
         self.cursor_col = self.current_line_len();
         self.snap_cursor_visible();
-        self.modified = true;
+        self.mark_edited();
     }
 
     pub fn empty() -> Self {
@@ -119,6 +119,7 @@ impl Pane {
             file_path: None,
             modified: false,
             git_diff: Vec::new(),
+            diff_stale: true,
             head_lines: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -129,10 +130,19 @@ impl Pane {
         }
     }
 
-    /// Re-diff the current buffer against HEAD. Called from the render loop so
-    /// the gutter updates in real-time as the user types.
-    pub fn recompute_git_diff(&mut self) {
-        self.git_diff = git::diff_with_head(self.head_lines.as_deref(), &self.lines);
+    /// Note that the buffer changed: it needs saving and a new git diff.
+    fn mark_edited(&mut self) {
+        self.modified = true;
+        self.diff_stale = true;
+    }
+
+    /// Bring `git_diff` up to date if anything changed. Called on every render
+    /// so the gutter follows typing.
+    pub fn update_git_diff(&mut self) {
+        if self.diff_stale {
+            self.git_diff = git::diff_with_head(self.head_lines.as_deref(), &self.lines);
+            self.diff_stale = false;
+        }
     }
 
     /// Re-fetch HEAD content from git (after a save, and after a commit moves
@@ -140,6 +150,7 @@ impl Pane {
     pub fn refresh_head_lines(&mut self) {
         if let Some(path) = &self.file_path {
             self.head_lines = git::get_head_lines(path);
+            self.diff_stale = true;
         }
     }
 
@@ -533,7 +544,7 @@ impl Pane {
         self.lines = lines;
         self.cursor_row = row;
         self.cursor_col = col;
-        self.modified = true;
+        self.mark_edited();
     }
 
     /// Record the state before a discrete edit. Invalidates redo history.
@@ -589,7 +600,7 @@ impl Pane {
             let removed = self.lines[0].clone();
             self.lines[0].clear();
             self.cursor_col = 0;
-            self.modified = true;
+            self.mark_edited();
             return removed;
         }
         let removed = self.lines.remove(self.cursor_row);
@@ -598,7 +609,7 @@ impl Pane {
             self.cursor_row = self.lines.len().saturating_sub(1);
         }
         self.clamp_col();
-        self.modified = true;
+        self.mark_edited();
         removed
     }
 
@@ -616,7 +627,7 @@ impl Pane {
         }
         self.cursor_row = lo.min(self.lines.len().saturating_sub(1));
         self.clamp_col();
-        self.modified = true;
+        self.mark_edited();
         removed
     }
 
@@ -650,7 +661,7 @@ impl Pane {
         self.cursor_row = sr;
         self.cursor_col = sc;
         self.clamp_col();
-        self.modified = true;
+        self.mark_edited();
         removed
     }
 
@@ -682,7 +693,7 @@ impl Pane {
         self.folds.lines_inserted(at, lines.len());
         self.cursor_row = at;
         self.clamp_col();
-        self.modified = true;
+        self.mark_edited();
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -690,7 +701,7 @@ impl Pane {
         let line = &mut self.lines[self.cursor_row];
         line.insert(byte_col(line, self.cursor_col), c);
         self.cursor_col += 1;
-        self.modified = true;
+        self.mark_edited();
     }
 
     /// Delete columns `from..to` of the cursor line, leaving the cursor at `from`.
@@ -700,7 +711,7 @@ impl Pane {
         line.replace_range(byte_col(line, from)..byte_col(line, to), "");
         self.cursor_col = from;
         self.clamp_col();
-        self.modified = true;
+        self.mark_edited();
     }
 
     /// Delete the character under the cursor (vim `x`).
@@ -752,14 +763,14 @@ impl Pane {
             self.cursor_col = self.current_line_len();
             self.lines[self.cursor_row].push_str(&current);
         }
-        self.modified = true;
+        self.mark_edited();
     }
 
     /// Insert a line break at the cursor. On a list item this continues the
     /// list (bullet, next number, fresh checkbox); on an empty item it ends it.
     pub fn insert_newline(&mut self) {
         self.snapshot_insert();
-        self.modified = true;
+        self.mark_edited();
         let line = &self.lines[self.cursor_row];
         let mut prefix = String::new();
         if let Some(cont) = structure::list_continuation(line) {
@@ -793,7 +804,7 @@ impl Pane {
         self.lines.insert(at, prefix);
         self.folds.lines_inserted(at, 1);
         self.cursor_row = at;
-        self.modified = true;
+        self.mark_edited();
     }
 
     pub fn open_line_above(&mut self) {
@@ -802,7 +813,7 @@ impl Pane {
         self.folds.lines_inserted(self.cursor_row, 1);
         self.lines.insert(self.cursor_row, String::new());
         self.cursor_col = 0;
-        self.modified = true;
+        self.mark_edited();
     }
 
     // ── Org structure editing ─────────────────────────────────────────────────
@@ -825,7 +836,7 @@ impl Pane {
                         self.cursor_col + 1
                     };
                 }
-                self.modified = true;
+                self.mark_edited();
                 Ok(if promote { "Promoted" } else { "Demoted" })
             }
             StructureOp::PromoteSubtree | StructureOp::DemoteSubtree => {
@@ -841,7 +852,7 @@ impl Pane {
                     self.lines[r] = line;
                 }
                 self.clamp_col();
-                self.modified = true;
+                self.mark_edited();
                 Ok(if promote {
                     "Promoted subtree"
                 } else {
@@ -861,7 +872,7 @@ impl Pane {
                 } else {
                     self.cursor_row - (mv.mid - mv.start)
                 };
-                self.modified = true;
+                self.mark_edited();
                 Ok(if down { "Moved down" } else { "Moved up" })
             }
             StructureOp::TodoNext | StructureOp::TodoPrev => {
@@ -871,7 +882,7 @@ impl Pane {
                 self.snapshot();
                 self.lines[row] = new;
                 self.clamp_col();
-                self.modified = true;
+                self.mark_edited();
                 Ok("TODO state changed")
             }
         }
@@ -918,7 +929,7 @@ impl Pane {
 
         self.snapshot();
         self.lines[self.cursor_row].replace_range(after_bullet..after_bullet + 3, new_cb);
-        self.modified = true;
+        self.mark_edited();
     }
 
     // ── Persistence ───────────────────────────────────────────────────────────
@@ -1307,6 +1318,20 @@ mod tests {
 
     fn type_str(p: &mut Pane, s: &str) {
         s.chars().for_each(|c| p.insert_char(c));
+    }
+
+    #[test]
+    fn git_diff_follows_edits_and_undo() {
+        let mut p = pane_with_doc("a\nb");
+        p.head_lines = Some(p.lines.clone());
+        p.update_git_diff();
+        assert_eq!(p.git_diff, vec![LineStatus::Unchanged; 2]);
+        type_str(&mut p, "x");
+        p.update_git_diff();
+        assert_eq!(p.git_diff[0], LineStatus::Modified);
+        p.undo();
+        p.update_git_diff();
+        assert_eq!(p.git_diff[0], LineStatus::Unchanged);
     }
 
     #[test]
