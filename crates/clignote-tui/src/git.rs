@@ -1,5 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LineStatus {
@@ -9,14 +11,16 @@ pub enum LineStatus {
     Modified,
 }
 
+/// The directory containing `path`, `.` for a bare file name.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Fetch the committed (HEAD) content of `path` from git.
 /// Returns `None` if the file is not tracked, the repo doesn't exist, etc.
 pub fn get_head_lines(path: &Path) -> Option<Vec<String>> {
-    let work_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-
     // `HEAD:./filename` resolves the path relative to the current working
     // directory inside the repo, which is what we want.
     let file_name = path.file_name()?;
@@ -25,7 +29,7 @@ pub fn get_head_lines(path: &Path) -> Option<Vec<String>> {
     let output = Command::new("git")
         .arg("show")
         .arg(&show_arg)
-        .current_dir(work_dir)
+        .current_dir(parent_dir(path))
         .output()
         .ok()?;
 
@@ -155,6 +159,101 @@ pub fn diff_with_head(head: Option<&[String]>, new: &[String]) -> Vec<LineStatus
     }
 
     result
+}
+
+// ── Commit and push ───────────────────────────────────────────────────────────
+
+/// A commit-and-push running on a worker thread.
+pub struct CommitJob {
+    rx: mpsc::Receiver<Result<String, String>>,
+    started: Instant,
+    saved: String,
+    msg: String,
+    pub path: PathBuf,
+}
+
+impl CommitJob {
+    /// Commit and push `path` in the background. `saved` is the status message
+    /// of the save that preceded it.
+    pub fn start(path: PathBuf, msg: String, saved: String) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (job_path, job_msg) = (path.clone(), msg.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(git_commit_push(&job_path, &job_msg));
+        });
+        Self {
+            rx,
+            started: Instant::now(),
+            saved,
+            msg,
+            path,
+        }
+    }
+
+    /// The status message to show once the job has finished.
+    pub fn poll(&self) -> Option<String> {
+        let result = match self.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("git job died".to_string()),
+        };
+        Some(match result {
+            Ok(out) => format!("{}; {out} ({})", self.saved, self.msg),
+            Err(e) => format!("{}; git: {e}", self.saved),
+        })
+    }
+
+    /// A spinner frame plus elapsed seconds, e.g. `⠹ committing and pushing… 3s`.
+    pub fn spinner_line(&self) -> String {
+        const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let elapsed = self.started.elapsed();
+        let frame = (elapsed.as_millis() / 100) as usize % FRAMES.len();
+        format!(
+            "{} committing and pushing… {}s",
+            FRAMES[frame],
+            elapsed.as_secs()
+        )
+    }
+}
+
+/// Run `git` in `dir`, returning trimmed stdout or a stderr-based error.
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = if err.trim().is_empty() {
+            String::from_utf8_lossy(&out.stdout)
+        } else {
+            err
+        };
+        Err(err.trim().lines().next().unwrap_or("failed").to_string())
+    }
+}
+
+/// Stage and commit `path` (skipped when unchanged), then push.
+fn git_commit_push(path: &Path, message: &str) -> Result<String, String> {
+    let dir = parent_dir(path);
+    let file = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .ok_or("invalid file name")?;
+    git(dir, &["add", "--", file])?;
+    let committed = git(dir, &["diff", "--cached", "--quiet", "--", file]).is_err();
+    if committed {
+        git(dir, &["commit", "-m", message, "--", file])?;
+    }
+    git(dir, &["push"]).or_else(|_| git(dir, &["push", "origin", "HEAD"]))?;
+    Ok(if committed {
+        "committed and pushed".into()
+    } else {
+        "nothing to commit, pushed".into()
+    })
 }
 
 #[cfg(test)]

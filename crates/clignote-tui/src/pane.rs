@@ -289,7 +289,7 @@ impl Pane {
     }
 
     /// Index of the screen row of the cursor's buffer row that holds the cursor.
-    fn cursor_segment(&self, segs: &[Range<usize>]) -> usize {
+    pub fn cursor_segment(&self, segs: &[Range<usize>]) -> usize {
         segs.iter()
             .position(|r| self.cursor_col < r.end)
             .unwrap_or(segs.len() - 1)
@@ -355,12 +355,7 @@ impl Pane {
         } else if !down && seg > 0 {
             (self.cursor_row, segs[seg - 1].clone())
         } else {
-            let other = if down {
-                fold::next_visible(ranges, self.lines.len(), self.cursor_row)
-            } else {
-                fold::prev_visible(ranges, self.cursor_row)
-            };
-            let Some(row) = other else {
+            let Some(row) = self.visible_neighbor(ranges, self.cursor_row, down) else {
                 return false;
             };
             let mut segs = self.row_segments(row);
@@ -510,44 +505,38 @@ impl Pane {
 
     /// Move up `n` visible rows (folded regions count as their heading).
     pub fn move_up(&mut self, n: usize) {
+        self.move_rows(n, false);
+    }
+
+    /// Move down `n` visible rows (folded regions count as their heading).
+    pub fn move_down(&mut self, n: usize) {
+        self.move_rows(n, true);
+    }
+
+    /// Move by screen row when wrapping, else by buffer row.
+    fn move_rows(&mut self, n: usize, down: bool) {
         let ranges = self.fold_ranges();
-        if self.wrap.is_some() {
-            for _ in 0..n {
-                if !self.visual_step(false, &ranges) {
+        for _ in 0..n {
+            if self.wrap.is_some() {
+                if !self.visual_step(down, &ranges) {
                     break;
                 }
-            }
-            self.clamp_col();
-            return;
-        }
-        for _ in 0..n {
-            match fold::prev_visible(&ranges, self.cursor_row) {
-                Some(prev) => self.cursor_row = prev,
-                None => break,
+            } else if let Some(row) = self.visible_neighbor(&ranges, self.cursor_row, down) {
+                self.cursor_row = row;
+            } else {
+                break;
             }
         }
         self.clamp_col();
     }
 
-    /// Move down `n` visible rows (folded regions count as their heading).
-    pub fn move_down(&mut self, n: usize) {
-        let ranges = self.fold_ranges();
-        if self.wrap.is_some() {
-            for _ in 0..n {
-                if !self.visual_step(true, &ranges) {
-                    break;
-                }
-            }
-            self.clamp_col();
-            return;
+    /// The visible row just below or above `row`.
+    fn visible_neighbor(&self, ranges: &[Range<usize>], row: usize, down: bool) -> Option<usize> {
+        if down {
+            fold::next_visible(ranges, self.lines.len(), row)
+        } else {
+            fold::prev_visible(ranges, row)
         }
-        for _ in 0..n {
-            match fold::next_visible(&ranges, self.lines.len(), self.cursor_row) {
-                Some(next) => self.cursor_row = next,
-                None => break,
-            }
-        }
-        self.clamp_col();
     }
 
     pub fn move_word_forward(&mut self) {
@@ -963,28 +952,14 @@ impl Pane {
     /// Toggle the checkbox on the current line if it is a list item with one.
     /// Cycles: `[ ]` → `[X]` → `[ ]`  (`[-]` also resets to `[ ]`).
     pub fn toggle_checkbox(&mut self) {
-        let line = self.lines[self.cursor_row].clone();
-        let indent = line.len() - line.trim_start().len();
-        let tail = &line[indent..];
-
-        let after_bullet = if tail.starts_with("- ") || tail.starts_with("+ ") {
-            indent + 2
-        } else {
-            let digits = tail.chars().take_while(char::is_ascii_digit).count();
-            if digits > 0 && tail.get(digits..).is_some_and(|s| s.starts_with(". ")) {
-                indent + digits + 2
-            } else {
-                return;
-            }
-        };
-
-        let rest = &line[after_bullet..];
-        let new_cb = if rest.starts_with("[ ] ") {
-            "[X]"
-        } else if rest.starts_with("[X] ") || rest.starts_with("[x] ") || rest.starts_with("[-] ") {
-            "[ ]"
-        } else {
+        let line = &self.lines[self.cursor_row];
+        let Some(after_bullet) = structure::bullet_end(line) else {
             return;
+        };
+        let new_cb = match line.get(after_bullet..after_bullet + 4) {
+            Some("[ ] ") => "[X]",
+            Some("[X] " | "[x] " | "[-] ") => "[ ]",
+            _ => return,
         };
 
         self.snapshot();
