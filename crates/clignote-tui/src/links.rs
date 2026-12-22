@@ -1,8 +1,4 @@
 //! Scanner for org `[[url]]` / `[[url][description]]` links.
-//!
-//! Generic over the element type so callers can scan `&[char]` (rendering) or
-//! `&[u8]` (cursor logic) with the same state machine.
-
 use std::ops::Range;
 
 /// One link found in a line. All indices are into the scanned slice.
@@ -24,7 +20,8 @@ impl LinkSpan {
     }
 }
 
-pub fn find_links<T: Copy + PartialEq>(s: &[T], open: T, close: T) -> Vec<LinkSpan> {
+pub fn find_links(s: &[char]) -> Vec<LinkSpan> {
+    let (open, close) = ('[', ']');
     let n = s.len();
     let mut out = Vec::new();
     let mut i = 0;
@@ -86,7 +83,7 @@ mod tests {
     use super::*;
 
     fn links(s: &str) -> Vec<LinkSpan> {
-        find_links(s.as_bytes(), b'[', b']')
+        find_links(&s.chars().collect::<Vec<_>>())
     }
 
     #[test]

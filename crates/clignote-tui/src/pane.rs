@@ -20,6 +20,25 @@ pub(crate) fn scroll_into_view(offset: &mut usize, pos: usize, size: usize) {
     }
 }
 
+/// Byte offset of character column `col` in `line`, or the end of the line
+/// when it is shorter than that.
+fn byte_col(line: &str, col: usize) -> usize {
+    line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
+}
+
+/// Number of characters in `line`.
+fn char_len(line: &str) -> usize {
+    line.chars().count()
+}
+
+/// Column of the start of the word after `col`: skips the rest of the current
+/// word, then whitespace. The line length when there is no next word.
+fn next_word_col(line: &str, col: usize) -> usize {
+    let rest = &line[byte_col(line, col)..];
+    let after_word = rest.trim_start_matches(|c: char| !c.is_whitespace());
+    char_len(line) - char_len(after_word.trim_start())
+}
+
 /// Buffer state saved for undo/redo: lines, cursor row, cursor col.
 type Snapshot = (Vec<String>, usize, usize);
 
@@ -27,6 +46,7 @@ type Snapshot = (Vec<String>, usize, usize);
 pub struct Pane {
     pub lines: Vec<String>,
     pub cursor_row: usize,
+    /// Character (not byte) column.
     pub cursor_col: usize,
     /// First visible buffer row (vertical scroll).
     pub viewport_top: usize,
@@ -126,7 +146,7 @@ impl Pane {
     // ── Geometry ──────────────────────────────────────────────────────────────
 
     pub fn current_line_len(&self) -> usize {
-        self.lines.get(self.cursor_row).map_or(0, String::len)
+        self.lines.get(self.cursor_row).map_or(0, |l| char_len(l))
     }
 
     pub fn clamp_col(&mut self) {
@@ -184,7 +204,7 @@ impl Pane {
     /// A single range when not wrapping.
     pub fn row_segments(&self, row: usize) -> Vec<Range<usize>> {
         let Some(w) = self.wrap else {
-            return wrap::whole(self.lines[row].len().max(1));
+            return wrap::whole(char_len(&self.lines[row]).max(1));
         };
         // In Insert mode the cursor row shows raw links and the cursor may sit
         // one cell past the end of the text.
@@ -258,7 +278,7 @@ impl Pane {
             // `viewport_left` is a screen offset, so it includes the indent.
             (self.viewport_left + x).saturating_sub(indent)
         };
-        let col = col.min(self.lines[row].len().saturating_sub(1));
+        let col = col.min(char_len(&self.lines[row]).saturating_sub(1));
         (row, col)
     }
 
@@ -470,31 +490,15 @@ impl Pane {
     }
 
     pub fn move_word_forward(&mut self) {
-        let bytes = self.lines[self.cursor_row].as_bytes();
-        let mut col = self.cursor_col;
-        while col < bytes.len() && !bytes[col].is_ascii_whitespace() {
-            col += 1;
-        }
-        while col < bytes.len() && bytes[col].is_ascii_whitespace() {
-            col += 1;
-        }
-        self.cursor_col = col.min(bytes.len().saturating_sub(1));
+        self.cursor_col = next_word_col(&self.lines[self.cursor_row], self.cursor_col);
+        self.clamp_col();
     }
 
     pub fn move_word_backward(&mut self) {
-        let bytes = self.lines[self.cursor_row].as_bytes();
-        let mut col = self.cursor_col;
-        if col == 0 {
-            return;
-        }
-        col -= 1;
-        while col > 0 && bytes[col].is_ascii_whitespace() {
-            col -= 1;
-        }
-        while col > 0 && !bytes[col - 1].is_ascii_whitespace() {
-            col -= 1;
-        }
-        self.cursor_col = col;
+        let line = &self.lines[self.cursor_row];
+        let before = line[..byte_col(line, self.cursor_col)].trim_end();
+        let word_start = before.trim_end_matches(|c: char| !c.is_whitespace());
+        self.cursor_col = char_len(word_start);
     }
 
     pub fn move_line_start(&mut self) {
@@ -629,34 +633,23 @@ impl Pane {
             (er, ec, sr, sc)
         };
 
-        if sr == er {
-            // Single line
-            let line = &mut self.lines[sr];
-            let ec_clamped = ec.min(line.len().saturating_sub(1));
-            let removed = line[sc..=ec_clamped].to_string();
-            line.replace_range(sc..=ec_clamped, "");
-            self.cursor_row = sr;
-            self.cursor_col = sc.min(self.lines[sr].len().saturating_sub(1));
-            self.modified = true;
-            return vec![removed];
-        }
-
-        // Multi-line: keep prefix of start line and suffix of end line
-        let end_line = &self.lines[er];
-        let end_suffix = end_line.get(ec + 1..).unwrap_or_default();
-        let joined = format!("{}{}", &self.lines[sr][..sc], end_suffix);
-
-        // Collect removed text
-        let mut removed: Vec<String> = Vec::with_capacity(er - sr + 1);
-        removed.push(self.lines[sr][sc..].to_string());
-        removed.extend(self.lines[sr + 1..er].iter().cloned());
-        removed.push(end_line[..=ec.min(end_line.len().saturating_sub(1))].to_string());
-
-        // Replace lines sr..=er with the joined result
-        self.lines.splice(sr..=er, [joined]);
-        self.folds.lines_removed(sr + 1, er - sr);
+        // The end column is inclusive.
+        let from = byte_col(&self.lines[sr], sc);
+        let to = byte_col(&self.lines[er], ec + 1);
+        let removed = if sr == er {
+            vec![self.lines[sr].drain(from..to.max(from)).collect()]
+        } else {
+            // Join the head of the first line with the tail of the last one.
+            let tail = self.lines[er].split_off(to);
+            let mut removed = vec![self.lines[sr].split_off(from)];
+            removed.extend(self.lines.drain(sr + 1..=er));
+            self.lines[sr].push_str(&tail);
+            self.folds.lines_removed(sr + 1, er - sr);
+            removed
+        };
         self.cursor_row = sr;
-        self.cursor_col = sc.min(self.lines[sr].len().saturating_sub(1));
+        self.cursor_col = sc;
+        self.clamp_col();
         self.modified = true;
         removed
     }
@@ -672,63 +665,59 @@ impl Pane {
     }
 
     pub fn paste_lines_after(&mut self, lines: &[String]) {
-        self.snapshot();
-        let insert_at = self.row_after(self.cursor_row);
-        self.lines
-            .splice(insert_at..insert_at, lines.iter().cloned());
-        self.folds.lines_inserted(insert_at, lines.len());
-        self.cursor_row = insert_at;
-        self.modified = true;
+        self.paste_lines_at(self.row_after(self.cursor_row), lines);
     }
 
     pub fn paste_lines_before(&mut self, lines: &[String]) {
+        self.paste_lines_at(self.cursor_row, lines);
+    }
+
+    /// Insert `lines` at row `at` and move the cursor to the first of them.
+    fn paste_lines_at(&mut self, at: usize, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
         self.snapshot();
-        let at = self.cursor_row;
         self.lines.splice(at..at, lines.iter().cloned());
         self.folds.lines_inserted(at, lines.len());
+        self.cursor_row = at;
+        self.clamp_col();
         self.modified = true;
     }
 
     pub fn insert_char(&mut self, c: char) {
         self.snapshot_insert();
-        self.lines[self.cursor_row].insert(self.cursor_col, c);
+        let line = &mut self.lines[self.cursor_row];
+        line.insert(byte_col(line, self.cursor_col), c);
         self.cursor_col += 1;
+        self.modified = true;
+    }
+
+    /// Delete columns `from..to` of the cursor line, leaving the cursor at `from`.
+    fn delete_cols(&mut self, from: usize, to: usize) {
+        self.snapshot();
+        let line = &mut self.lines[self.cursor_row];
+        line.replace_range(byte_col(line, from)..byte_col(line, to), "");
+        self.cursor_col = from;
+        self.clamp_col();
         self.modified = true;
     }
 
     /// Delete the character under the cursor (vim `x`).
     pub fn delete_char_at_cursor(&mut self) {
-        if self.lines[self.cursor_row].is_empty() {
-            return;
+        let len = self.current_line_len();
+        if len > 0 {
+            let col = self.cursor_col.min(len - 1);
+            self.delete_cols(col, col + 1);
         }
-        self.snapshot();
-        let line = &mut self.lines[self.cursor_row];
-        let col = self.cursor_col.min(line.len() - 1);
-        line.remove(col);
-        self.cursor_col = col.min(line.len().saturating_sub(1));
-        self.modified = true;
     }
 
-    /// Delete from cursor to end of current word (vim `dw`).
+    /// Delete from cursor to the start of the next word (vim `dw`).
     pub fn delete_word(&mut self) {
-        let bytes = self.lines[self.cursor_row].as_bytes();
-        let col = self.cursor_col;
-        if col >= bytes.len() {
-            return;
+        if self.cursor_col < self.current_line_len() {
+            let end = next_word_col(&self.lines[self.cursor_row], self.cursor_col);
+            self.delete_cols(self.cursor_col, end);
         }
-        // Mirror move_word_forward: skip non-whitespace then whitespace
-        let mut end = col;
-        while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
-            end += 1;
-        }
-        while end < bytes.len() && bytes[end].is_ascii_whitespace() {
-            end += 1;
-        }
-        self.snapshot();
-        let line = &mut self.lines[self.cursor_row];
-        line.replace_range(col..end, "");
-        self.cursor_col = col.min(line.len().saturating_sub(1));
-        self.modified = true;
     }
 
     /// Delete from the cursor up to, but not including, the next `target` on
@@ -736,20 +725,14 @@ impl Pane {
     /// the buffer is untouched when it was not.
     pub fn delete_till_char(&mut self, target: char) -> bool {
         let col = self.cursor_col;
-        let line = &self.lines[self.cursor_row];
-        let Some(cur) = line.get(col..).and_then(|rest| rest.chars().next()) else {
+        let found = self.lines[self.cursor_row]
+            .chars()
+            .skip(col + 1)
+            .position(|c| c == target);
+        let Some(offset) = found else {
             return false;
         };
-        let search_from = col + cur.len_utf8();
-        let Some(offset) = line[search_from..].find(target) else {
-            return false;
-        };
-        let end = search_from + offset;
-        self.snapshot();
-        let line = &mut self.lines[self.cursor_row];
-        line.replace_range(col..end, "");
-        self.cursor_col = col.min(line.len().saturating_sub(1));
-        self.modified = true;
+        self.delete_cols(col, col + 1 + offset);
         true
     }
 
@@ -759,48 +742,43 @@ impl Pane {
         }
         self.snapshot_insert();
         if self.cursor_col > 0 {
-            self.cursor_col -= 1;
-            self.lines[self.cursor_row].remove(self.cursor_col);
-            self.modified = true;
+            self.cursor_col = self.cursor_col.min(self.current_line_len()) - 1;
+            let line = &mut self.lines[self.cursor_row];
+            line.remove(byte_col(line, self.cursor_col));
         } else {
             let current = self.lines.remove(self.cursor_row);
             self.folds.lines_removed(self.cursor_row, 1);
             self.cursor_row -= 1;
-            self.cursor_col = self.lines[self.cursor_row].len();
+            self.cursor_col = self.current_line_len();
             self.lines[self.cursor_row].push_str(&current);
-            self.modified = true;
         }
+        self.modified = true;
     }
 
     /// Insert a line break at the cursor. On a list item this continues the
     /// list (bullet, next number, fresh checkbox); on an empty item it ends it.
     pub fn insert_newline(&mut self) {
         self.snapshot_insert();
-        if let Some(cont) = structure::list_continuation(&self.lines[self.cursor_row]) {
-            let line_len = self.lines[self.cursor_row].len();
-            if cont.empty && self.cursor_col >= line_len {
+        self.modified = true;
+        let line = &self.lines[self.cursor_row];
+        let mut prefix = String::new();
+        if let Some(cont) = structure::list_continuation(line) {
+            if cont.empty && self.cursor_col >= char_len(line) {
                 self.lines[self.cursor_row].clear();
                 self.cursor_col = 0;
-                self.modified = true;
                 return;
             }
+            // Breaking inside the bullet itself is a plain newline.
             if self.cursor_col >= cont.own_len {
-                let rest = self.lines[self.cursor_row].split_off(self.cursor_col);
-                self.cursor_row += 1;
-                self.cursor_col = cont.next_prefix.len();
-                self.lines
-                    .insert(self.cursor_row, format!("{}{rest}", cont.next_prefix));
-                self.folds.lines_inserted(self.cursor_row, 1);
-                self.modified = true;
-                return;
+                prefix = cont.next_prefix;
             }
         }
-        let rest = self.lines[self.cursor_row].split_off(self.cursor_col);
+        let at = byte_col(line, self.cursor_col);
+        self.cursor_col = prefix.len(); // ASCII, so bytes == chars
+        prefix.push_str(&self.lines[self.cursor_row].split_off(at));
         self.cursor_row += 1;
-        self.lines.insert(self.cursor_row, rest);
+        self.lines.insert(self.cursor_row, prefix);
         self.folds.lines_inserted(self.cursor_row, 1);
-        self.cursor_col = 0;
-        self.modified = true;
     }
 
     pub fn open_line_below(&mut self) {
@@ -904,12 +882,11 @@ impl Pane {
     /// Return the URL of the `[[url]]` or `[[url][desc]]` link under the cursor,
     /// or `None` if the cursor is not inside a link.
     pub fn link_at_cursor(&self) -> Option<String> {
-        let line = self.lines.get(self.cursor_row)?;
-        let col = self.cursor_col;
-        links::find_links(line.as_bytes(), b'[', b']')
+        let chars: Vec<char> = self.lines.get(self.cursor_row)?.chars().collect();
+        links::find_links(&chars)
             .into_iter()
-            .find(|l| (l.start..=l.end).contains(&col))
-            .map(|l| line[l.url].to_string())
+            .find(|l| (l.start..=l.end).contains(&self.cursor_col))
+            .map(|l| chars[l.url].iter().collect())
     }
 
     /// Toggle the checkbox on the current line if it is a list item with one.
@@ -989,6 +966,66 @@ mod tests {
         let mut p = pane_with_line("hello");
         assert!(!p.delete_till_char('z'));
         assert_eq!(p.lines[0], "hello");
+    }
+
+    #[test]
+    fn accented_text_can_be_typed_and_edited() {
+        let mut p = Pane::empty();
+        type_str(&mut p, "déjà vu");
+        assert_eq!((p.lines[0].as_str(), p.cursor_col), ("déjà vu", 7));
+        p.delete_char_before();
+        assert_eq!(p.lines[0], "déjà v");
+        p.cursor_col = 4;
+        p.insert_newline();
+        assert_eq!(p.lines, vec!["déjà", " v"]);
+    }
+
+    #[test]
+    fn motions_and_deletes_count_characters() {
+        let mut p = pane_with_line("été à Lyon");
+        p.move_word_forward();
+        assert_eq!(p.cursor_col, 4);
+        p.move_word_forward();
+        assert_eq!(p.cursor_col, 6);
+        p.move_word_backward();
+        assert_eq!(p.cursor_col, 4);
+        p.delete_word();
+        assert_eq!(p.lines[0], "été Lyon");
+        p.move_line_start();
+        p.delete_char_at_cursor();
+        assert_eq!(p.lines[0], "té Lyon");
+        assert!(p.delete_till_char('L'));
+        assert_eq!(p.lines[0], "Lyon");
+        p.move_line_end();
+        assert_eq!(p.cursor_col, 3);
+    }
+
+    #[test]
+    fn link_after_accents_is_found_under_the_cursor() {
+        let mut p = pane_with_line("éééé [[u][d]]");
+        p.cursor_col = 5;
+        assert_eq!(p.link_at_cursor().as_deref(), Some("u"));
+        p.cursor_col = 4;
+        assert_eq!(p.link_at_cursor(), None);
+    }
+
+    #[test]
+    fn pasting_nothing_is_a_noop() {
+        let mut p = pane_with_line("a");
+        p.paste_lines_after(&[]);
+        assert_eq!((p.cursor_row, p.modified), (0, false));
+    }
+
+    #[test]
+    fn char_selection_may_touch_blank_lines() {
+        let mut p = pane_with_doc("abc\n\nx");
+        assert_eq!(p.delete_char_selection((0, 1), (1, 0)), vec!["bc", ""]);
+        assert_eq!(p.lines, vec!["a", "x"]);
+        let mut p = pane_with_line("");
+        assert_eq!(p.delete_char_selection((0, 0), (0, 0)), vec![""]);
+        let mut p = pane_with_line("àéî");
+        assert_eq!(p.delete_char_selection((0, 1), (0, 1)), vec!["é"]);
+        assert_eq!(p.lines, vec!["àî"]);
     }
 
     fn pane_with_doc(s: &str) -> Pane {
