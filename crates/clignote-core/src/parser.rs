@@ -225,26 +225,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Collect consecutive text lines. The first line is taken whatever its
+    /// token: lines that mean nothing here (a stray `:END:`, a `#+caption:`
+    /// under a heading) are kept as text, and the parser always advances.
     fn parse_paragraph(&mut self) -> Option<Block> {
-        let mut lines: Vec<Vec<Inline>> = Vec::new();
-
+        let mut lines = vec![parse_inline(self.advance()?)];
         while let Some(LineToken::Text(s)) = self.peek_token() {
             lines.push(parse_inline(&s));
             self.advance();
         }
-
-        if lines.is_empty() {
-            None
-        } else {
-            Some(Block::Paragraph(lines))
-        }
+        Some(Block::Paragraph(lines))
     }
 }
 
 // ── Headline parsing ──────────────────────────────────────────────────────────
 
 /// Known TODO keywords. Extend as needed.
-const TODO_KEYWORDS: &[&str] = &[
+pub const TODO_KEYWORDS: &[&str] = &[
     "TODO",
     "DONE",
     "DOING",
@@ -255,8 +252,7 @@ const TODO_KEYWORDS: &[&str] = &[
 ];
 
 fn parse_headline(level: u8, rest: &str) -> Headline {
-    let (title_and_tags, tags) = extract_tags(rest.trim());
-    let s = title_and_tags.trim();
+    let (s, tags) = extract_tags(rest.trim());
 
     // TODO keyword
     let (todo_keyword, s) = extract_todo_keyword(s);
@@ -298,71 +294,24 @@ fn extract_priority(s: &str) -> (Option<char>, &str) {
 
 /// Separate the trailing tag group (`:tag1:tag2:`) from the title.
 ///
-/// Tags must be at the end of the line, preceded by whitespace, in the form
-/// `:word1:word2:…:` where each word contains only tag-valid characters.
-fn extract_tags(s: &str) -> (String, Vec<String>) {
-    if !s.ends_with(':') {
-        return (s.to_string(), vec![]);
-    }
-
-    let bytes = s.as_bytes();
-    // `pos` always points to the position of a ':' we're about to look left of.
-    // We start from the final ':'.
-    let mut pos = s.len() - 1; // index of the last ':'
-    let mut segments: Vec<&str> = Vec::new();
-
-    loop {
-        // Scan backwards from pos-1 to find the start of the current tag segment.
-        let seg_end = pos;
-        let mut seg_start = pos;
-        while seg_start > 0 && bytes[seg_start - 1] != b':' {
-            seg_start -= 1;
-        }
-        let tag = &s[seg_start..seg_end];
-
-        if tag.is_empty() || !tag.chars().all(is_tag_char) {
-            break;
-        }
-        segments.push(tag);
-
-        if seg_start == 0 {
-            break; // no opening ':'
-        }
-        // bytes[seg_start - 1] == b':'  (the ':' that opens this segment)
-        let opening_colon = seg_start - 1;
-
-        if opening_colon == 0 {
-            // Opening ':' is at the very start of the string — no space before it.
-            break;
-        }
-        let before_opening = bytes[opening_colon - 1];
-        if before_opening.is_ascii_whitespace() {
-            // Found the full tag section.
-            let tag_str = &s[opening_colon..]; // ":tag1:tag2:…:"
-            let tags: Vec<String> = tag_str[1..tag_str.len() - 1]
-                .split(':')
-                .filter(|t| !t.is_empty() && t.chars().all(is_tag_char))
-                .map(std::string::ToString::to_string)
-                .collect();
-            if !tags.is_empty() {
-                return (s[..opening_colon].trim_end().to_string(), tags);
-            }
-            break;
-        }
-        if before_opening == b':' {
-            // There's another colon — means we're inside a longer tag section;
-            // this shouldn't happen with the way we walk, but be safe.
-            break;
-        }
-        // The char before the opening ':' is a tag char (i.e. ':' is mid-word).
-        // Not a valid tag section boundary — keep walking left to find the real one.
-        pos = opening_colon;
-    }
-
-    (s.to_string(), vec![])
+/// The group must be the last word of the line, preceded by whitespace, and
+/// each tag must be non-empty and contain only tag-valid characters.
+fn extract_tags(s: &str) -> (&str, Vec<String>) {
+    let split = s.rfind(|c: char| c.is_ascii_whitespace()).and_then(|ws| {
+        let group = s[ws + 1..].strip_prefix(':')?.strip_suffix(':')?;
+        let valid = group
+            .split(':')
+            .all(|t| !t.is_empty() && t.chars().all(is_tag_char));
+        valid.then(|| {
+            let tags = group.split(':').map(str::to_owned).collect();
+            (s[..ws].trim_end(), tags)
+        })
+    });
+    split.unwrap_or((s, Vec::new()))
 }
 
-fn is_tag_char(c: char) -> bool {
+/// Whether `c` may appear in a heading tag.
+pub fn is_tag_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '@' || c == '#' || c == '%'
 }
 
@@ -443,6 +392,24 @@ mod tests {
         let h = doc.sections[0].headline.as_ref().unwrap();
         assert_eq!(h.tags, vec!["work", "urgent"]);
         assert_eq!(h.title, vec![text("My heading")]);
+    }
+
+    #[test]
+    fn colons_that_are_not_tags_stay_in_the_title() {
+        for title in ["ends with colon:", "a :b::c:", "a:b:", ":only:"] {
+            let doc = parse(&format!("* {title}\n"));
+            let h = doc.sections[0].headline.as_ref().unwrap();
+            assert!(h.tags.is_empty(), "{title}");
+            assert_eq!(h.title, vec![text(title)]);
+        }
+    }
+
+    #[test]
+    fn stray_lines_under_a_heading_are_kept_as_text() {
+        for line in ["#+caption: x", ":END:", ":KEY: value", "#+end_src"] {
+            let src = format!("* H\n{line}\nbody\n");
+            assert_eq!(crate::serialize(&parse(&src)), src);
+        }
     }
 
     #[test]
